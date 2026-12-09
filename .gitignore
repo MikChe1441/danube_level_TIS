@@ -1,0 +1,6 @@
+# Результаты работы скрипта
+*.sqlite
+*.sqlite-journal
+*.csv
+*.coverage.json
+__pycache__/
