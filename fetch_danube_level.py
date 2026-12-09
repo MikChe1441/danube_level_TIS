@@ -71,7 +71,13 @@ fetch_danube_level.py
          будущие разрывы автоматически не возникают. Исторический
          разрыв 2024–2025 при этом не «выдумывается» — он остаётся
          видимым в отчёте, пока оператор не опубликует проверенные
-         данные или не будет оформлен официальный запрос.
+         данные или не будет оформлен официальный запрос;
+      4) опционально (`--aggregators`) — открытый CSV агрегатора
+         DanubeAlert, который перепубликует официальные значения
+         DoRIS/Danube FIS. Он закрывает бОльшую часть разрыва
+         2024–2025, но имеет самый низкий приоритет и явно помечается
+         в колонках source/quality (см. блок «АГРЕГАТОРЫ И
+         АВТОРИЗАЦИЯ» ниже).
 
 Официальные страницы и наборы данных (все URL — в коде ниже)
 -------------------------------------------------------------
@@ -107,6 +113,59 @@ Danube FIS Portal:
   * карточка поста:         https://www.danubeportal.com/waterLevel/details/ATFRB00001G000122231
   * данные на странице:     JS-переменная `var measure = [...]` (последние ~10 значений)
 
+АГРЕГАТОРЫ И АВТОРИЗАЦИЯ (опционально, по флагу `--aggregators`)
+----------------------------------------------------------------
+Проверено на 2026-12-09; ни один агрегатор не является первоисточником,
+поэтому его данные имеют САМЫЙ НИЗКИЙ приоритет и заполняют только те
+даты, которых нет ни в одном официальном источнике.
+
+1) DanubeAlert — открытый CSV без регистрации (используется в скрипте):
+   * портал:              https://danubealert.com/
+   * страница поста:      https://danubealert.com/de/history/achleiten
+   * серия (id=353):      https://danubealert.com/api/hidrologie/serie/353/csv
+   * формат:              CSV `date,level_cm,source`; source = `doris`
+                          (DoRIS/viaDonau) или `danubeportal` (Danube FIS);
+                          ~18.7 тыс. суточных строк 1976-01-01..сегодня.
+   * что это даёт:        закрывает бОльшую часть разрыва 2024–2025
+                          (проверено: 2024-01-01..2025-12-09 покрыто
+                          почти полностью, кроме 2024-01-01..2024-09-18
+                          и 1–2 суток в октябре 2025).
+   * ограничения:         это сторонняя перепубликация официальных значений
+                          DoRIS/Danube FIS (не проверенные eHYD-средние),
+                          без гарантий SLA; значения не «проверенные».
+
+2) PEGELONLINE/WSV — открытый, но только 31 день (см. выше).
+
+3) PegelAlarm (SOBOS) — ТРЕБУЕТ АВТОРИЗАЦИИ, поэтому в скрипте не используется:
+   * API:                 https://api.pegelalarm.at/api/station/1.1/
+   * пример истории:      https://api.pegelalarm.at/api/station/1.1/height/<commonId>/history?loadStartDate=2024-01-01&loadEndDate=2025-01-01&granularity=day
+   * без токена:          HTTP 401 `{"status":{"code":401,...}}`
+   * с токеном:           заголовок `X-AUTH-TOKEN: <ключ>` (ключ выдаётся
+                          после регистрации на https://www.pegelalarm.at/,
+                          условия использования — на сайте оператора).
+   * покрытие:            у Achleiten в анонимной демо-выдаче поста нет,
+                          поэтому даже с токеном источник считается
+                          вспомогательным (приоритет ниже официальных).
+   * как включить:        раскомментировать `pegelalarm_fetch_history`
+                          и передать токен через переменную окружения
+                          PEGELALARM_TOKEN (см. функцию ниже — заглушка
+                          с готовым запросом и разбором ответа).
+
+4) DoRIS (doris.bmimi.gv.at) / viadonau-график — открытый, но только ~1 год:
+   * карточка поста:      https://doris.bmimi.gv.at/  (пост Achleiten)
+   * iframe-график:       https://www.viadonau.org/planetweb/pegel2015/index.php?id=ACHL&a=b
+   * CSV для Dygraph:     https://www.viadonau.org/planetweb/pegel2015/csvdata.php?id=ACHL
+     (параметры дат игнорируются, отдаётся ~последний год 15-мин значений)
+
+5) DanubeHIS (ICPDR):    https://www.danubehis.org/ — в суточных списках
+   уровней Австрия/Achleiten отсутствует, поэтому не используется.
+
+Вывод по авторизации: платной/закрытой подписки для этого поста не нужно —
+всё, что реально доступно, уже открыто (eHYD + hydro.ooe + PEGELONLINE +
+Danube FIS + DanubeAlert). Единственный источник, который «не пускает»
+(PegelAlarm), требует лишь бесплатной регистрации, но он всё равно
+перепубликует те же официальные данные.
+
 Запуск
 ------
     python3 fetch_danube_level.py \
@@ -120,8 +179,10 @@ Danube FIS Portal:
 from __future__ import annotations
 
 import argparse
+import io
 import json
 import logging
+import os
 import re
 import sqlite3
 import sys
@@ -167,6 +228,23 @@ DANUBE_FIS_DETAILS = (
     "https://www.danubeportal.com/waterLevel/details/ATFRB00001G000122231"
 )
 
+# --- Агрегаторы (неофициальная перепубликация официальных значений) --------
+# DanubeAlert: открытый CSV по серии поста (см. блок про агрегаторы в docstring).
+DANUBEALERT_SERIES_ID = "353"
+DANUBEALERT_PAGE = "https://danubealert.com/de/history/achleiten"
+DANUBEALERT_CSV = f"https://danubealert.com/api/hidrologie/serie/{DANUBEALERT_SERIES_ID}/csv"
+
+# PegelAlarm (SOBOS): требует токен (X-AUTH-TOKEN). Берётся из env, чтобы
+# ключ не попадал в репозиторий. По умолчанию источник выключен.
+PEGELALARM_HISTORY = (
+    "https://api.pegelalarm.at/api/station/1.1/height/{common_id}/history"
+    "?loadStartDate={start}&loadEndDate={end}&granularity=day"
+)
+PEGELALARM_TOKEN_ENV = "PEGELALARM_TOKEN"
+# commonId поста Achleiten в PegelAlarm не опубликован; подставляется вручную,
+# если появится (например, "207019-at" или числовой id из интерфейса).
+PEGELALARM_COMMON_ID = ""
+
 # Приоритет источников при совпадении дат.
 # Чем меньше число — тем «официальнее»/предпочтительнее значение.
 SOURCE_PRIORITY = {
@@ -176,6 +254,9 @@ SOURCE_PRIORITY = {
     "PEGELONLINE": 30,      # наш расчёт суточного среднего из 15-мин сырых данных
     "DanubeFIS": 32,        # мгновенное значение; используется для «сегодня»,
                             # если нет полного суточного среднего
+    # --- агрегаторы: только заполнение «дыр», никогда не перезапись официальных
+    "pegelalarm": 55,       # агрегатор (нужна авторизация), см. docstring
+    "danubealert": 60,      # агрегатор DoRIS/Danube FIS, открытый CSV
 }
 
 # Человекочитаемые названия и флаги качества
@@ -185,6 +266,8 @@ SOURCE_LABEL = {
     "hydro.ooe": "Hydrographischer Dienst Oberösterreich, provisional daily mean",
     "PEGELONLINE": "PEGELONLINE/WSV, derived daily mean from 15-min raw data",
     "DanubeFIS": "Danube FIS Portal (ICPDR/viaDonau), instantaneous ~23:45",
+    "pegelalarm": "PegelAlarm/SOBOS aggregator (behind API token), daily value",
+    "danubealert": "DanubeAlert aggregator (re-publication of DoRIS/Danube FIS), daily value",
 }
 
 REQUEST_TIMEOUT = (15, 90)  # (connect, read), секунды
@@ -614,6 +697,179 @@ def danube_fis_fetch_recent(session: requests.Session) -> pd.DataFrame:
 
 
 # ---------------------------------------------------------------------------
+# 6b. Агрегаторы (опционально): DanubeAlert (открыто), PegelAlarm (по токену)
+# ---------------------------------------------------------------------------
+
+def danubealert_fetch_daily(session: requests.Session) -> pd.DataFrame:
+    """
+    Открытый CSV агрегатора DanubeAlert — единственный найденный источник,
+    который закрывает бОльшую часть разрыва 2024-01-01..2025-12-09.
+
+    Endpoint (без регистрации, обычный GET):
+      https://danubealert.com/api/hidrologie/serie/353/csv
+      * 353 — id серии поста Achleiten (страница
+        https://danubealert.com/de/history/achleiten, откуда id и берётся);
+      * Referer обязателен «по-хорошему», иначе часть CDN отдаёт 403.
+
+    Формат ответа (utf-8, запятая):
+        date,level_cm,source
+        1976-01-01,255,doris
+        2026-12-09,246,danubeportal
+      * source = `doris`        — DoRIS/viaDonau (официальные данные Австрии);
+      * source = `danubeportal` — Danube FIS Portal (ICPDR/viaDonau).
+
+    ВАЖНО:
+      * это НЕ проверенные суточные средние eHYD, а перепубликация
+        оперативных значений => приоритет 60 (ниже всех официальных);
+      * на одну дату в CSV бывает ДВЕ строки (doris + danubeportal) —
+        оставляем doris (более «полное» суточное значение), danubeportal
+        используем только если doris за эту дату нет;
+      * значения в см, приведены к местной дате Europe/Vienna.
+    """
+    response = session.get(
+        DANUBEALERT_CSV,
+        timeout=REQUEST_TIMEOUT,
+        headers={
+            "Referer": DANUBEALERT_PAGE,
+            "Accept": "text/csv,text/plain;q=0.9,*/*;q=0.8",
+        },
+    )
+    if response.status_code != 200:
+        raise SourceError(f"DanubeAlert: HTTP {response.status_code} for {DANUBEALERT_CSV}")
+
+    return parse_danubealert_csv(response.text)
+
+
+def parse_danubealert_csv(text: str) -> pd.DataFrame:
+    """Разбор CSV DanubeAlert (вынесен отдельно для `--aggregator-csv`)."""
+    frame = pd.read_csv(io.StringIO(text))
+    if "date" not in frame.columns or "level_cm" not in frame.columns:
+        raise SourceError(f"DanubeAlert: unexpected columns {list(frame.columns)}")
+
+    frame = frame.copy()
+    frame["date"] = pd.to_datetime(frame["date"], errors="coerce", format="mixed").dt.date
+    frame["water_level_cm"] = pd.to_numeric(frame["level_cm"], errors="coerce")
+    frame = frame.dropna(subset=["date", "water_level_cm"])
+    frame = frame[frame["water_level_cm"] > 0]  # 0 = «нет данных» в этом CSV
+
+    # Внутренний источник агрегатора сохраняем в поле quality — так в итоговой
+    # таблице видно провенанс: aggregator:doris / aggregator:danubeportal.
+    if "source" in frame.columns:
+        origin = frame["source"].fillna("unknown").astype(str).str.lower()
+    else:
+        origin = pd.Series("unknown", index=frame.index)
+    frame["_origin_rank"] = origin.map({"doris": 0, "danubeportal": 1}).fillna(2).astype(int)
+    frame["source"] = "danubealert"
+    frame["quality"] = "aggregator:" + origin
+    frame["is_checked"] = 0
+    frame["is_partial"] = 0
+    frame["timestamp_local"] = pd.to_datetime(frame["date"]).dt.tz_localize(
+        LOCAL_TZ, ambiguous="NaT", nonexistent="shift_forward"
+    ) + pd.Timedelta(hours=12)  # суточное значение => метка «полдень местного времени»
+
+    frame = frame.sort_values(["date", "_origin_rank"]).drop_duplicates(subset=["date"], keep="first")
+    return frame[
+        [
+            "date",
+            "timestamp_local",
+            "water_level_cm",
+            "source",
+            "quality",
+            "is_checked",
+            "is_partial",
+        ]
+    ].reset_index(drop=True)
+
+
+def pegelalarm_fetch_history(
+    session: requests.Session,
+    start: date,
+    end: date,
+    common_id: str = PEGELALARM_COMMON_ID,
+    token: str | None = None,
+) -> pd.DataFrame:
+    """
+    ЗАГОТОВКА источника, требующего авторизации (по умолчанию не вызывается).
+
+    Зачем: PegelAlarm (SOBOS GmbH) — агрегатор, который умеет отдавать
+    историю по постам, но только по API-токену. Без токена сервер отвечает
+    `401 {"status":{"code":401,"description":"Unauthorized"}}`; анонимная
+    демо-выдача содержит лишь 2 поста (Rhein/Bonn и Krems/Kremsmünster),
+    Achleiten там нет.
+
+    Активация:
+        1) зарегистрироваться на https://www.pegelalarm.at/ и получить ключ;
+        2) export PEGELALARM_TOKEN=...;
+        3) указать commonId поста в PEGELALARM_COMMON_ID;
+        4) запустить скрипт с флагом --aggregators (функция вызовется,
+           только если задан и токен, и common_id).
+
+    Запрос (см. PEGELALARM_HISTORY):
+        GET https://api.pegelalarm.at/api/station/1.1/height/<commonId>/history
+            ?loadStartDate=YYYY-MM-DD&loadEndDate=YYYY-MM-DD&granularity=day
+        headers: X-AUTH-TOKEN: <ключ>
+
+    Ожидаемый ответ (JSON): {"status": {...}, "payload": {"<commonId>":
+        {"height": [{"timestamp": "<ms или ISO>", "value": <см>}, ...]}}}
+    Разбор намеренно терпимый: ищем список словарей с полями
+    timestamp/date/time и value/height.
+    """
+    token = token or os.environ.get(PEGELALARM_TOKEN_ENV, "")
+    if not token or not common_id:
+        raise SourceError(
+            "PegelAlarm: требуется API-токен (env PEGELALARM_TOKEN) и commonId поста; "
+            "без них источник недоступен"
+        )
+
+    url = PEGELALARM_HISTORY.format(
+        common_id=common_id, start=start.isoformat(), end=end.isoformat()
+    )
+    payload = get_json(session, url, headers={"X-AUTH-TOKEN": token, "Accept": "application/json"})
+    if isinstance(payload, dict) and payload.get("status", {}).get("code") not in (None, 200):
+        raise SourceError(f"PegelAlarm: {payload.get('status')}")
+
+    rows: list[dict[str, Any]] = []
+    for item in _walk_measurements(payload):
+        ts_raw = item.get("timestamp") or item.get("date") or item.get("time")
+        value = item.get("value", item.get("height"))
+        if ts_raw is None or value is None:
+            continue
+        ts = pd.to_datetime(ts_raw, errors="coerce", unit="ms" if isinstance(ts_raw, (int, float)) else None)
+        if pd.isna(ts):
+            continue
+        if ts.tzinfo is None:
+            ts = ts.tz_localize(LOCAL_TZ, ambiguous="NaT", nonexistent="shift_forward")
+        rows.append({"timestamp_local": ts, "water_level_cm": float(value)})
+
+    if not rows:
+        raise SourceError("PegelAlarm: ответ не содержит измерений")
+
+    frame = pd.DataFrame(rows)
+    frame["date"] = frame["timestamp_local"].dt.date
+    frame["source"] = "pegelalarm"
+    frame["quality"] = "aggregator:daily"
+    frame["is_checked"] = 0
+    frame["is_partial"] = 0
+    frame = frame.drop_duplicates(subset=["date"], keep="last")
+    return frame
+
+
+def _walk_measurements(node: Any) -> Iterable[dict[str, Any]]:
+    """Рекурсивно собирает словари измерений из произвольного JSON агрегатора."""
+    if isinstance(node, dict):
+        if any(k in node for k in ("timestamp", "date", "time")) and any(
+            k in node for k in ("value", "height")
+        ):
+            yield node
+            return
+        for value in node.values():
+            yield from _walk_measurements(value)
+    elif isinstance(node, list):
+        for item in node:
+            yield from _walk_measurements(item)
+
+
+# ---------------------------------------------------------------------------
 # 7. Слияние, отчёт о покрытии, SQLite
 # ---------------------------------------------------------------------------
 
@@ -651,7 +907,8 @@ def merge_sources(frames: Iterable[pd.DataFrame], history_start: date) -> pd.Dat
     Объединяет источники по календарной дате.
 
     Правило: для одной даты выбирается строка с минимальным
-    source_priority (eHYD > hydro.ooe > PEGELONLINE > DanubeFIS).
+    source_priority (eHYD > external-official > hydro.ooe >
+    PEGELONLINE > DanubeFIS > pegelalarm > danubealert).
     Так проверенный архив никогда не перезаписывается оперативными
     значениями, а при отсутствии eHYD используется лучший официальный
     оперативный источник.
@@ -991,6 +1248,22 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         ),
     )
     parser.add_argument(
+        "--aggregators",
+        action="store_true",
+        help=(
+            "Разрешить агрегаторы (DanubeAlert, при наличии токена — PegelAlarm). "
+            "Их данные имеют самый низкий приоритет и заполняют только даты, "
+            "отсутствующие в официальных источниках (закрывает бОльшую часть "
+            "разрыва 2024–2025). Помечаются source='danubealert' + quality='aggregator:*'"
+        ),
+    )
+    parser.add_argument(
+        "--aggregator-csv",
+        type=Path,
+        default=None,
+        help="Локальная копия CSV DanubeAlert (date,level_cm,source) вместо запроса в сеть",
+    )
+    parser.add_argument(
         "--skip-recent",
         action="store_true",
         help="Не обращаться к оперативным источникам (только eHYD + локальный кэш)",
@@ -1105,6 +1378,40 @@ def main(argv: list[str] | None = None) -> int:
             errors.append(f"DanubeFIS: {exc}")
             logging.warning("Danube FIS failed: %s", exc)
 
+    # --- 2b. Агрегаторы (опционально, самый низкий приоритет) -----------
+    # Включаются флагом --aggregators (или --aggregator-csv при наличии
+    # сохранённой копии). Правило простое: агрегатор НИКОГДА не перезаписывает
+    # официальное значение (см. SOURCE_PRIORITY: 60 против 10..32), он только
+    # заполняет даты, которых нет ни в eHYD, ни в оперативных сервисах.
+    if args.aggregators or args.aggregator_csv:
+        try:
+            if args.aggregator_csv:
+                text = args.aggregator_csv.read_text(encoding="utf-8")
+                agg_frame = parse_danubealert_csv(text)
+                logging.info("danubealert: loaded local copy %s", args.aggregator_csv)
+            else:
+                agg_frame = danubealert_fetch_daily(session)
+            logging.info(
+                "danubealert: parsed %d daily rows, %s .. %s",
+                len(agg_frame),
+                agg_frame["date"].min(),
+                agg_frame["date"].max(),
+            )
+            frames.append(agg_frame)
+
+            # PegelAlarm — только если пользователь сам задал токен и commonId.
+            if os.environ.get(PEGELALARM_TOKEN_ENV) and PEGELALARM_COMMON_ID:
+                try:
+                    pa_frame = pegelalarm_fetch_history(session, history_start, today_local)
+                    logging.info("pegelalarm: parsed %d daily rows", len(pa_frame))
+                    frames.append(pa_frame)
+                except SourceError as exc:
+                    errors.append(f"pegelalarm: {exc}")
+                    logging.warning("PegelAlarm failed: %s", exc)
+        except (SourceError, OSError) as exc:
+            errors.append(f"danubealert: {exc}")
+            logging.warning("DanubeAlert failed: %s", exc)
+
     # --- 3. Накопленный кэш (не теряем прошлые оперативные данные) ------
     cached = pd.DataFrame()
     if args.db.exists() and not args.rebuild:
@@ -1118,6 +1425,11 @@ def main(argv: list[str] | None = None) -> int:
                 cached["timestamp_utc"] = pd.to_datetime(cached["timestamp_utc"], utc=True, errors="coerce")
                 if "is_partial" not in cached.columns:
                     cached["is_partial"] = 0
+                # Данные агрегаторов попадают в кэш только при явно включённых
+                # агрегаторах: иначе повторный запуск без флага не должен
+                # «протаскивать» их в итоговую таблицу.
+                if not (args.aggregators or args.aggregator_csv) and "source" in cached.columns:
+                    cached = cached[~cached["source"].isin(["danubealert", "pegelalarm"])]
                 logging.info("Cache: loaded %d observation rows", len(cached))
                 frames.append(
                     cached[
@@ -1146,6 +1458,14 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     report = coverage_report(merged, history_start, today_local)
+
+    # Отдельно считаем покрытие БЕЗ агрегаторов: это честный показатель того,
+    # что дают только официальные источники, и то, что закрыл агрегатор.
+    agg_mask = merged["source"].isin(["danubealert", "pegelalarm"])
+    official_merged = merged[~agg_mask]
+    report["aggregated_days"] = int(agg_mask.sum())
+    report["official_only"] = coverage_report(official_merged, history_start, today_local)
+
     logging.info(
         "Merged: %d daily rows, %s .. %s",
         len(merged),
@@ -1153,14 +1473,29 @@ def main(argv: list[str] | None = None) -> int:
         merged["date"].max(),
     )
     logging.info(
-        "Coverage: %d/%d days, missing=%d",
+        "Coverage: %d/%d days, missing=%d (of which filled by aggregators: %d)",
         report["rows_present"],
         report["rows_expected"],
         report["missing_days_total"],
+        report["aggregated_days"],
     )
+    logging.info(
+        "Coverage without aggregators: %d/%d days, missing=%d",
+        report["official_only"]["rows_present"],
+        report["official_only"]["rows_expected"],
+        report["official_only"]["missing_days_total"],
+    )
+    for gap in report["official_only"]["gaps"]:
+        logging.warning(
+            "GAP (official sources): %s .. %s (%d days)%s",
+            gap["start"],
+            gap["end"],
+            gap["days"],
+            " — закрыт агрегатором" if gap not in report["gaps"] else "",
+        )
     for gap in report["gaps"]:
         logging.warning(
-            "GAP: %s .. %s (%d days) — no official open daily data",
+            "GAP (even with aggregators): %s .. %s (%d days)",
             gap["start"],
             gap["end"],
             gap["days"],
@@ -1210,8 +1545,17 @@ def main(argv: list[str] | None = None) -> int:
     print(f"CSV    : {args.csv}")
     print(f"Report : {report_path}")
     print(f"Rows   : {len(merged)} daily values ({merged['date'].min()} .. {merged['date'].max()})")
+    print(
+        f"Coverage: official-only {report['official_only']['rows_present']}/"
+        f"{report['official_only']['rows_expected']} days, "
+        f"aggregator-filled {report['aggregated_days']}"
+    )
+    if report["official_only"]["gaps"]:
+        print("Gaps in OFFICIAL open sources:")
+        for gap in report["official_only"]["gaps"]:
+            print(f"  {gap['start']} .. {gap['end']}  ({gap['days']} days)")
     if report["gaps"]:
-        print("Gaps (official open data unavailable):")
+        print("Gaps remaining even with aggregators:")
         for gap in report["gaps"]:
             print(f"  {gap['start']} .. {gap['end']}  ({gap['days']} days)")
     if errors:
